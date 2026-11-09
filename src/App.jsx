@@ -9508,6 +9508,20 @@ function packToolbar(fileBase) {
     + "})();</" + "script>";
 }
 
+// Mon–Fri days in a month ("YYYY-MM"), public holidays not excluded. The current month counts only up to today,
+// so a mid-month pack is not understated; a month that has not started has none.
+function weekdaysInMonth(mo, today = new Date()) {
+  const [y, m] = String(mo || "").split("-").map(Number);
+  if (!y || !m) return 0;
+  const last = new Date(y, m, 0).getDate();
+  const isCurrent = today.getFullYear() === y && today.getMonth() + 1 === m;
+  if (new Date(y, m - 1, 1) > today) return 0;
+  const end = isCurrent ? today.getDate() : last;
+  let n = 0;
+  for (let d = 1; d <= end; d++) { const wd = new Date(y, m - 1, d).getDay(); if (wd !== 0 && wd !== 6) n++; }
+  return n;
+}
+
 function generateFinancePack({ plRecords = [], cashRecords = [], commentary = null }) {
   const ENTS = [
     { key: "NIET",    label: "NIET",           color: "#2D1B69" },
@@ -9746,26 +9760,27 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
       + bodyRow(lineCol(series, "Cash received (AUD)", c), cmtPanel("TREND", fm(ct), "Group cash " + moFull(cur), TEAL, bulletsFor(c, rules))) + insightStrip(c));
   }
 
-  /* S5: Cash collections — daily average */
+  /* S5: Cash collections — daily average = month total ÷ weekdays (Mon–Fri) */
   function s5() {
-    function days(mo) { const [y, m] = mo.split("-"); return new Date(+y, +m, 0).getDate(); }
+    const days = mo => weekdaysInMonth(mo);
     const series = ENTS.map(e => ({ label: e.label, color: e.color, values: months.map(m => { const d = days(m); return d ? csv(e.key, m, "totalReceived") / d : null; }) }));
     const grpVals = months.map(m => { const d = days(m); return d ? grpCs(m, "totalReceived") / d : null; });
     series.push({ label: "Group", color: "#8E8E93", values: grpVals });
     const cta = grpVals[grpVals.length - 1] || 0, pta = grpVals[grpVals.length - 2] || 0, ya = grpVals[0] || 0;
     const yoy = momPct(cta, ya);
     const rules = [
-      "Group daily avg: " + fm(cta) + " in " + moFull(cur) + ".",
+      "Group per weekday: " + fm(cta) + " in " + moFull(cur) + ".",
       yoy != null ? "Year-on-year: " + (yoy >= 0 ? "+" : "") + yoy.toFixed(1) + "%." : null,
-      "Daily averages remove month-length effects for a cleaner run-rate read.",
+      "Daily average = month total ÷ weekdays (Mon–Fri); " + moFull(cur) + " had " + (cur ? days(cur) : 0) + " weekdays.",
     ];
     const c = register("cash-daily", "cash", "Cash collections — daily average", {
-      month: moFull(cur), daysInMonth: cur ? days(cur) : null,
+      month: moFull(cur), weekdays: cur ? days(cur) : null, prevWeekdays: prev ? days(prev) : null, method: "month total divided by weekdays (Mon-Fri); public holidays are not excluded",
       group: { dailyAverage: cta, prevDailyAverage: pta, changePct: momPct(cta, pta), ...(yearAgo ? { lastYearDailyAverage: ya, yoyPct: yoy } : {}) },
-      entities: ENTS.map(e => ({ entity: e.label, dailyAverage: cur ? csv(e.key, cur, "totalReceived") / days(cur) : 0, prevDailyAverage: prev ? csv(e.key, prev, "totalReceived") / days(prev) : 0 })),
+      entities: ENTS.map(e => ({ entity: e.label, dailyAverage: cur && days(cur) ? csv(e.key, cur, "totalReceived") / days(cur) : 0, prevDailyAverage: prev && days(prev) ? csv(e.key, prev, "totalReceived") / days(prev) : 0 })),
     }, rules);
     return slide(slHdr("Cash collections — daily average", moLabel(months[0]) + " – " + moLabel(cur))
-      + bodyRow(lineCol(series, "Cash per day (AUD)", c), cmtPanel("RUN-RATE", fm(cta), "Group daily avg " + moFull(cur), TEAL, bulletsFor(c, rules))) + insightStrip(c));
+      + bodyRow(lineCol(series, "Cash per weekday (AUD)", c), cmtPanel("RUN-RATE", fm(cta), "Group per weekday " + moFull(cur), TEAL, bulletsFor(c, rules))) + insightStrip(c)
+      + "<p class='note'>Daily average = month total ÷ weekdays (Mon–Fri; public holidays not excluded). " + esc(moFull(cur)) + ": " + (cur ? days(cur) : 0) + " weekdays" + (cur && days(cur) < weekdaysInMonth(cur, new Date(+cur.slice(0, 4), +cur.slice(5, 7), 0)) ? " so far" : "") + ".</p>");
   }
 
   /* S6: Cash collections — from new enrolments */
