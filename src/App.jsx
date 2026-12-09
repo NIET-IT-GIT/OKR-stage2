@@ -2941,14 +2941,14 @@ function pursuitOwnerIds(user, users) {
 }
 
 // NIET Pilot — P&L records and top courses. Account codes are never sent; income is split into course revenue
-// (FFS/I or Fee for Service Income accounts, merged per course, as in the Finance Pack) and other income.
+// (FFS/I, FFS/D or Fee for Service Income accounts, one line per course and student type, as in the Finance Pack) and other income.
 const stripAccountCode = account => String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim() || String(account || "");
 // Bad debts are left out of expense lists (Finance Pack top 20, Pilot); P&L totals still include them
 const isBadDebts = account => /^bad\s+debts?$/i.test(stripAccountCode(account).replace(/\s+/g, " ").trim());
 function pilotPlSections(plRecords, fmtMoney) {
   if (!plRecords.length) return { plRawSection: "P&L MONTHLY RECORDS: None uploaded yet.", plTopLineItems: "TOP COURSES BY REVENUE: No P&L data uploaded yet." };
   const money = v => `${fmtMoney(v)} [${Math.round(v)}]`;
-  const plRawSection = `P&L MONTHLY RECORDS (${plRecords.length} record(s)). Course revenue = income accounts named FFS/I or Fee for Service Income, one line per course; when asked about course revenue use only those lines, never rent, interest, fees or materials. Bad debts are not listed among the expense lines (the Expenses totals include them):\n` +
+  const plRawSection = `P&L MONTHLY RECORDS (${plRecords.length} record(s)). Course revenue = income accounts named FFS/I (international students), FFS/D (domestic students) or Fee for Service Income (shown as the course name alone), one line per course and student type; when asked about course revenue use only those lines, never rent, interest, fees or materials. Bad debts are not listed among the expense lines (the Expenses totals include them):\n` +
     [...plRecords].sort((a, b) => b.month.localeCompare(a.month) || a.rto.localeCompare(b.rto)).map(r => {
       const items = r.lineItems || [];
       const courses = courseRevenueLines(items), courseTotal = courses.reduce((t, c) => t + c.amount, 0);
@@ -2967,7 +2967,7 @@ function pilotPlSections(plRecords, fmtMoney) {
     .sort((a, b) => b.amount - a.amount).slice(0, 15);
   const plTopLineItems = top.length
     ? `TOP COURSES BY REVENUE — ${latestMonth} (course revenue only, each RTO separately, sorted by amount desc):\n` + top.map((c, i) => `  ${i + 1}. ${c.course} (${c.rto}): ${money(c.amount)}`).join("\n")
-    : `TOP COURSES BY REVENUE — ${latestMonth}: no course revenue lines (FFS/I or Fee for Service Income) in this month.`;
+    : `TOP COURSES BY REVENUE — ${latestMonth}: no course revenue lines (FFS/I, FFS/D or Fee for Service Income) in this month.`;
   return { plRawSection, plTopLineItems };
 }
 
@@ -9492,21 +9492,28 @@ function packToolbar(fileBase) {
 
 // Mon–Fri days in a month ("YYYY-MM"), public holidays not excluded. The current month counts only up to today,
 // so a mid-month pack is not understated; a month that has not started has none.
-// Course revenue = income accounts named "FFS/I - <course>" or "Fee for Service Income - <course>" (after the
-// account code). Returns the course name without code or prefix, or null for any other account (rent, interest, fees…).
-function courseRevenueName(account) {
-  const m = /^(?:FFS\s*\/\s*I|Fee\s+for\s+Service\s+Income)\b\s*[-–:]?\s*(.*)$/i.exec(String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim());
-  return m ? (m[1].trim() || "Unnamed course") : null;
+// Course revenue = income accounts named "FFS/I - <course>" (international students), "FFS/D - <course>" (domestic
+// students) or "Fee for Service Income - <course>", after the account code. Returns { tag: "FFS/I" | "FFS/D" | "", course },
+// or null for any other account (rent, interest, fees, materials…).
+function courseRevenueInfo(account) {
+  const m = /^(?:FFS\s*\/\s*([ID])|Fee\s+for\s+Service\s+Income)\b\s*[-–:]?\s*(.*)$/i.exec(String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim());
+  return m ? { tag: m[1] ? "FFS/" + m[1].toUpperCase() : "", course: m[2].trim() || "Unnamed course" } : null;
 }
-// One row per course: lines with the same course name (either prefix, any code) are added together
+// The name shown: "FFS/I - Diploma of Business", "FFS/D - Diploma of Business"; Fee for Service Income lines show the course alone
+function courseRevenueName(account) {
+  const info = courseRevenueInfo(account);
+  return info ? (info.tag ? info.tag + " - " + info.course : info.course) : null;
+}
+// One row per shown name: the same course under FFS/I and FFS/D stays apart; lines with the same name (any code) are added together
 function courseRevenueLines(lineItems) {
   const by = new Map();
   (lineItems || []).forEach(li => {
     if (li.category !== "trading_income" && li.category !== "other_income") return;
-    const name = courseRevenueName(li.account);
-    if (!name) return;
+    const info = courseRevenueInfo(li.account);
+    if (!info) return;
+    const name = info.tag ? info.tag + " - " + info.course : info.course;
     const key = name.toLowerCase().replace(/\s+/g, " ");
-    const row = by.get(key) || { key, course: name, amount: 0, accounts: [] };
+    const row = by.get(key) || { key, course: name, tag: info.tag, amount: 0, accounts: [] };
     row.amount += Number(li.amount) || 0;
     row.accounts.push(li.account);
     by.set(key, row);
@@ -9843,6 +9850,9 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
     const total = items.reduce((t, x) => t + x.amount, 0), prevTotal = prevItems.reduce((t, x) => t + x.amount, 0);
     const trading = plv(entKey, cur, "tradingIncome");
     const sharePct = trading ? Math.round(total / trading * 100) : null;
+    const byTag = tag => items.filter(x => x.tag === tag).reduce((t, x) => t + x.amount, 0);
+    const intl = byTag("FFS/I"), dom = byTag("FFS/D"), other = byTag("");
+    const split = [intl ? "FFS/I " + fm(intl) : null, dom ? "FFS/D " + fm(dom) : null, other ? "Other fee for service " + fm(other) : null].filter(Boolean);
     const top = items.slice(0, 13), rest = items.slice(13);
     const disp = rest.length ? [...top, { course: "Other courses (" + rest.length + ")", amount: rest.reduce((t, x) => t + x.amount, 0) }] : top;
     const barItems = disp.map(li => ({ label: li.course, value: li.amount, color: COVER_BG }));
@@ -9851,10 +9861,11 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
     const rules = [
       "Course revenue: " + fm(total) + (sharePct != null ? " (" + sharePct + "% of trading income)." : "."),
       top1 ? "Largest course: " + top1.course + " at " + fm(top1.amount) + " (" + topPct + "% of course revenue)." : null,
+      split.length > 1 ? "Split: " + split.join(" · ") + "." : null,
       items.length + " course" + (items.length !== 1 ? "s" : "") + " with revenue this month.",
     ];
     const c = register("rev-" + entKey, "revenue", "Revenue by course — " + entLabel, {
-      entity: entLabel, month: moFull(cur), basis: "course revenue = income accounts named FFS/I or Fee for Service Income, one row per course",
+      entity: entLabel, month: moFull(cur), basis: "course revenue = income accounts named FFS/I (international students), FFS/D (domestic students) or Fee for Service Income; one row per course and student type", internationalFFSI: intl, domesticFFSD: dom, otherFeeForService: other,
       courseRevenue: total, prevCourseRevenue: prevTotal, changePct: momPct(total, prevTotal), tradingIncome: trading, courseShareOfTradingIncomePct: pctOf(total, trading), courses: items.length,
       topCourses: top.map(li => { const p = prevOf(li.key);
         return { course: li.course, amount: li.amount, shareOfCourseRevenuePct: pctOf(li.amount, total), prevAmount: p, change: li.amount - p }; }),
@@ -9862,10 +9873,10 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
     }, rules);
     const body = items.length
       ? hbarCol(barItems, c, { pad: 8, label: "Revenue by course" })
-      : "<div class='chart-col'><div class='empty'>No course revenue lines (FFS/I or Fee for Service Income) in " + esc(moFull(cur)) + ".</div></div>";
+      : "<div class='chart-col'><div class='empty'>No course revenue lines (FFS/I, FFS/D or Fee for Service Income) in " + esc(moFull(cur)) + ".</div></div>";
     return slide(slHdr("Revenue by course — " + entLabel, moFull(cur).toUpperCase())
       + bodyRow(body, cmtPanel(head, fm(total), "Course revenue " + moFull(cur) + (sharePct != null ? " · " + sharePct + "% of trading income" : ""), TEAL, bulletsFor(c, rules))) + insightStrip(c)
-      + "<p class='note'>Course revenue = income accounts named FFS/I or Fee for Service Income; the same course under both is shown as one row. Other income lines (rent, interest, fees, materials) are left out.</p>");
+      + "<p class='note'>" + (split.length ? "<b>" + esc(split.join(" · ")) + ".</b> " : "") + "Course revenue = income accounts named FFS/I (international students), FFS/D (domestic students) or Fee for Service Income (shown by course name). FFS/I and FFS/D lines of the same course are shown separately. Other income lines (rent, interest, fees, materials) are left out.</p>");
   }
 
   /* S13: Consolidated cost base — top 20, by account name (codes dropped, same name across entities combined), bad debts left out */
