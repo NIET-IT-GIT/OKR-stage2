@@ -2943,15 +2943,17 @@ function pursuitOwnerIds(user, users) {
 // NIET Pilot — P&L records and top courses. Account codes are never sent; income is split into course revenue
 // (FFS/I or Fee for Service Income accounts, merged per course, as in the Finance Pack) and other income.
 const stripAccountCode = account => String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim() || String(account || "");
+// Bad debts are left out of expense lists (Finance Pack top 20, Pilot); P&L totals still include them
+const isBadDebts = account => /^bad\s+debts?$/i.test(stripAccountCode(account).replace(/\s+/g, " ").trim());
 function pilotPlSections(plRecords, fmtMoney) {
   if (!plRecords.length) return { plRawSection: "P&L MONTHLY RECORDS: None uploaded yet.", plTopLineItems: "TOP COURSES BY REVENUE: No P&L data uploaded yet." };
   const money = v => `${fmtMoney(v)} [${Math.round(v)}]`;
-  const plRawSection = `P&L MONTHLY RECORDS (${plRecords.length} record(s)). Course revenue = income accounts named FFS/I or Fee for Service Income, one line per course; when asked about course revenue use only those lines, never rent, interest, fees or materials:\n` +
+  const plRawSection = `P&L MONTHLY RECORDS (${plRecords.length} record(s)). Course revenue = income accounts named FFS/I or Fee for Service Income, one line per course; when asked about course revenue use only those lines, never rent, interest, fees or materials. Bad debts are not listed among the expense lines (the Expenses totals include them):\n` +
     [...plRecords].sort((a, b) => b.month.localeCompare(a.month) || a.rto.localeCompare(b.rto)).map(r => {
       const items = r.lineItems || [];
       const courses = courseRevenueLines(items), courseTotal = courses.reduce((t, c) => t + c.amount, 0);
       const otherInc = items.filter(i => (i.category === "trading_income" || i.category === "other_income") && !courseRevenueName(i.account));
-      const exp = items.filter(i => i.category === "expenses");
+      const exp = items.filter(i => i.category === "expenses" && !isBadDebts(i.account));
       return [
         `  ${r.month} | ${r.rto}: Trading Income ${fmtMoney(r.tradingIncome)}, Other Income ${fmtMoney(r.otherIncome)}, Total Income ${fmtMoney((r.tradingIncome || 0) + (r.otherIncome || 0))}, Expenses ${fmtMoney(r.totalExpenses)}, Net Profit ${fmtMoney(r.netProfit)}, Course revenue ${fmtMoney(courseTotal)}`,
         ...(courses.length ? ["    Course revenue (by course):", ...courses.map(c => `      ${c.course}: ${money(c.amount)}`)] : []),
@@ -9866,12 +9868,22 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
       + "<p class='note'>Course revenue = income accounts named FFS/I or Fee for Service Income; the same course under both is shown as one row. Other income lines (rent, interest, fees, materials) are left out.</p>");
   }
 
-  /* S13: Consolidated cost base — top 20 */
+  /* S13: Consolidated cost base — top 20, by account name (codes dropped, same name across entities combined), bad debts left out */
   function s13() {
-    const expMap = {}, prevMap = {};
-    plM.filter(x => x.month === cur).forEach(r => (r.lineItems || []).filter(li => li.category === "expenses").forEach(li => { expMap[li.account] = (expMap[li.account] || 0) + li.amount; }));
-    plM.filter(x => x.month === prev).forEach(r => (r.lineItems || []).filter(li => li.category === "expenses").forEach(li => { prevMap[li.account] = (prevMap[li.account] || 0) + li.amount; }));
-    const items = Object.entries(expMap).sort((a, b) => b[1] - a[1]).slice(0, 20);
+    const byName = mo => {
+      const map = new Map();
+      plM.filter(x => x.month === mo).forEach(r => (r.lineItems || []).filter(li => li.category === "expenses" && !isBadDebts(li.account)).forEach(li => {
+        const name = stripAccountCode(li.account), key = name.toLowerCase().replace(/\s+/g, " ");
+        const row = map.get(key) || [name, 0];
+        row[1] += Number(li.amount) || 0;
+        map.set(key, row);
+      }));
+      return map;
+    };
+    const curMap = byName(cur), prevByKey = byName(prev);
+    const prevMap = Object.fromEntries([...curMap.keys()].map(k => [curMap.get(k)[0], prevByKey.get(k)?.[1] || 0]));
+    const items = [...curMap.values()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 20);
+    const badDebts = plM.filter(x => x.month === cur).flatMap(r => r.lineItems || []).filter(li => li.category === "expenses" && isBadDebts(li.account)).reduce((t, li) => t + (Number(li.amount) || 0), 0);
     const top3 = items.slice(0, 3).reduce((s, [, v]) => s + v, 0);
     const grpE = grpPl(cur, "totalExpenses"), prevE = grpPl(prev, "totalExpenses");
     const top3Pct = grpE ? Math.round(top3 / grpE * 100) : 0;
@@ -9884,10 +9896,12 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
     const c = register("cost-base", "costs", "Consolidated cost base — top 20 expenses", {
       month: moFull(cur), totalExpenses: grpE, prevTotalExpenses: prevE, changePct: momPct(grpE, prevE), top3SharePct: pctOf(top3, grpE),
       topLines: items.map(([account, amount]) => ({ account, amount, shareOfExpensesPct: pctOf(amount, grpE), prevAmount: prevMap[account] || 0, change: amount - (prevMap[account] || 0) })),
+      basis: "top 20 expense accounts by name across all entities; bad debts left out of the list but included in totalExpenses", badDebtsExcluded: badDebts,
     }, rules);
     const barItems = items.map(([acc, amt]) => ({ label: acc, value: amt, color: COVER_BG }));
     return slide(slHdr("Consolidated cost base — top 20 expenses", moFull(cur).toUpperCase() + " · ALL ENTITIES")
-      + bodyRow(hbarCol(barItems, c, { pad: 5, label: "Top 20 expenses" }), cmtPanel("COST BASE", fm(grpE), "Oper. expenses all entities", TEAL, bulletsFor(c, rules))) + insightStrip(c));
+      + bodyRow(hbarCol(barItems, c, { pad: 5, label: "Top 20 expenses" }), cmtPanel("COST BASE", fm(grpE), "Oper. expenses all entities", TEAL, bulletsFor(c, rules))) + insightStrip(c)
+      + "<p class='note'>Bad debts are left out of the top 20 (included in the total). Account codes removed; the same account name across entities is combined.</p>");
   }
 
   /* S14/16/18: Profitability per entity */
