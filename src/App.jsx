@@ -2940,6 +2940,35 @@ function pursuitOwnerIds(user, users) {
   return new Set((user.deptId ? users.filter(u => u.deptId === user.deptId) : [user]).map(u => u.id));
 }
 
+// NIET Pilot — P&L records and top courses. Account codes are never sent; income is split into course revenue
+// (FFS/I or Fee for Service Income accounts, merged per course, as in the Finance Pack) and other income.
+const stripAccountCode = account => String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim() || String(account || "");
+function pilotPlSections(plRecords, fmtMoney) {
+  if (!plRecords.length) return { plRawSection: "P&L MONTHLY RECORDS: None uploaded yet.", plTopLineItems: "TOP COURSES BY REVENUE: No P&L data uploaded yet." };
+  const money = v => `${fmtMoney(v)} [${Math.round(v)}]`;
+  const plRawSection = `P&L MONTHLY RECORDS (${plRecords.length} record(s)). Course revenue = income accounts named FFS/I or Fee for Service Income, one line per course; when asked about course revenue use only those lines, never rent, interest, fees or materials:\n` +
+    [...plRecords].sort((a, b) => b.month.localeCompare(a.month) || a.rto.localeCompare(b.rto)).map(r => {
+      const items = r.lineItems || [];
+      const courses = courseRevenueLines(items), courseTotal = courses.reduce((t, c) => t + c.amount, 0);
+      const otherInc = items.filter(i => (i.category === "trading_income" || i.category === "other_income") && !courseRevenueName(i.account));
+      const exp = items.filter(i => i.category === "expenses");
+      return [
+        `  ${r.month} | ${r.rto}: Trading Income ${fmtMoney(r.tradingIncome)}, Other Income ${fmtMoney(r.otherIncome)}, Total Income ${fmtMoney((r.tradingIncome || 0) + (r.otherIncome || 0))}, Expenses ${fmtMoney(r.totalExpenses)}, Net Profit ${fmtMoney(r.netProfit)}, Course revenue ${fmtMoney(courseTotal)}`,
+        ...(courses.length ? ["    Course revenue (by course):", ...courses.map(c => `      ${c.course}: ${money(c.amount)}`)] : []),
+        ...(otherInc.length ? ["    Other income (not course revenue):", ...otherInc.map(i => `      ${stripAccountCode(i.account)}: ${money(i.amount)}`)] : []),
+        ...(exp.length ? ["    Expenses:", ...exp.map(i => `      ${stripAccountCode(i.account)}: ${money(i.amount)}`)] : []),
+      ].join("\n");
+    }).join("\n");
+  const latestMonth = [...plRecords].sort((a, b) => b.month.localeCompare(a.month))[0].month;
+  const top = plRecords.filter(r => r.month === latestMonth)
+    .flatMap(r => courseRevenueLines(r.lineItems).map(c => ({ ...c, rto: r.rto })))
+    .sort((a, b) => b.amount - a.amount).slice(0, 15);
+  const plTopLineItems = top.length
+    ? `TOP COURSES BY REVENUE — ${latestMonth} (course revenue only, each RTO separately, sorted by amount desc):\n` + top.map((c, i) => `  ${i + 1}. ${c.course} (${c.rto}): ${money(c.amount)}`).join("\n")
+    : `TOP COURSES BY REVENUE — ${latestMonth}: no course revenue lines (FFS/I or Fee for Service Income) in this month.`;
+  return { plRawSection, plTopLineItems };
+}
+
 // NIET Pilot context — projects (pursuits excluded; they have their own section)
 function pilotProjectSection({ projects, users, depts, fmtMoney }) {
   const real = projects.filter(p => p.type !== "pursuit");
@@ -3512,32 +3541,7 @@ function AdminPortal({ user, onLogout, state, allUsers, dispatch, onImpersonate 
       coeSection = [`WEEKLY ENROLMENT RECORDS (COE / Non-COE): ${coeWeeks.length} week(s) | Total: ${coeRecords.length} records (NIET/CB/Rhodes + Educare combined)`, coeByWeek.join("\n")].join("\n");
     }
 
-    const plRawSection = plRecords.length === 0
-      ? "P&L MONTHLY RECORDS: None uploaded yet."
-      : `P&L MONTHLY RECORDS (${plRecords.length} record(s)):\n` +
-        [...plRecords].sort((a, b) => b.month.localeCompare(a.month) || a.rto.localeCompare(b.rto))
-          .map(r => {
-            const liLines = [["trading_income","Trading Income"],["other_income","Other Income"],["expenses","Expenses"]].flatMap(([cat, catLabel]) => {
-              const items = (r.lineItems || []).filter(i => i.category === cat);
-              if (!items.length) return [];
-              return [`    ${catLabel}:`, ...items.map(i => `      ${i.account}: ${fmtMoney(i.amount)} [${Math.round(i.amount)}]`)];
-            });
-            return [
-              `  ${r.month} | ${r.rto}: Trading Income ${fmtMoney(r.tradingIncome)}, Other Income ${fmtMoney(r.otherIncome)}, Total Income ${fmtMoney((r.tradingIncome||0)+(r.otherIncome||0))}, Expenses ${fmtMoney(r.totalExpenses)}, Net Profit ${fmtMoney(r.netProfit)}`,
-              ...liLines,
-            ].join("\n");
-          })
-          .join("\n");
-
-    const plTopLineItems = (() => {
-      if (!plRecords.length) return "TOP INCOME LINE ITEMS: No P&L data uploaded yet.";
-      const latestMonth = [...plRecords].sort((a, b) => b.month.localeCompare(a.month))[0]?.month;
-      const allItems = plRecords.filter(r => r.month === latestMonth).flatMap(r =>
-        (r.lineItems || []).filter(i => i.category === "trading_income" || i.category === "other_income").map(i => ({ account: i.account, amount: i.amount, rto: r.rto }))
-      ).sort((a, b) => b.amount - a.amount).slice(0, 15);
-      return `TOP INCOME LINE ITEMS — ${latestMonth} (all RTOs combined, sorted by amount desc):\n` +
-        allItems.map((i, idx) => `  ${idx + 1}. ${i.account} (${i.rto}): ${fmtMoney(i.amount)} [${Math.round(i.amount)}]`).join("\n");
-    })();
+    const { plRawSection, plTopLineItems } = pilotPlSections(plRecords, fmtMoney);
     const topProjects = (() => {
       const withIncome = projects.filter(p => p.income != null && p.income > 0).sort((a, b) => b.income - a.income).slice(0, 10);
       if (!withIncome.length) return "TOP PROJECTS BY INCOME: No project income data available.";
@@ -9113,31 +9117,7 @@ function buildNietPilotContext({ state, enrLoaded, enrRecords, enrError, coeLoad
     });
     coeSection = [`WEEKLY ENROLMENT RECORDS (COE / Non-COE): ${coeWeeks.length} week(s) | Total: ${coeRecords.length} records (NIET/CB/Rhodes + Educare combined)`, coeByWeek.join("\n")].join("\n");
   }
-  const plRawSection = plRecords.length === 0
-    ? "P&L MONTHLY RECORDS: None uploaded yet."
-    : `P&L MONTHLY RECORDS (${plRecords.length} record(s)):\n` +
-      [...plRecords].sort((a, b) => b.month.localeCompare(a.month) || a.rto.localeCompare(b.rto))
-        .map(r => {
-          const liLines = [["trading_income","Trading Income"],["other_income","Other Income"],["expenses","Expenses"]].flatMap(([cat, catLabel]) => {
-            const items = (r.lineItems || []).filter(i => i.category === cat);
-            if (!items.length) return [];
-            return [`    ${catLabel}:`, ...items.map(i => `      ${i.account}: ${fmtMoney(i.amount)} [${Math.round(i.amount)}]`)];
-          });
-          return [
-            `  ${r.month} | ${r.rto}: Trading Income ${fmtMoney(r.tradingIncome)}, Other Income ${fmtMoney(r.otherIncome)}, Total Income ${fmtMoney((r.tradingIncome||0)+(r.otherIncome||0))}, Expenses ${fmtMoney(r.totalExpenses)}, Net Profit ${fmtMoney(r.netProfit)}`,
-            ...liLines,
-          ].join("\n");
-        })
-        .join("\n");
-  const plTopLineItems = (() => {
-    if (!plRecords.length) return "TOP INCOME LINE ITEMS: No P&L data uploaded yet.";
-    const latestMonth = [...plRecords].sort((a, b) => b.month.localeCompare(a.month))[0]?.month;
-    const allItems = plRecords.filter(r => r.month === latestMonth).flatMap(r =>
-      (r.lineItems || []).filter(i => i.category === "trading_income" || i.category === "other_income").map(i => ({ account: i.account, amount: i.amount, rto: r.rto }))
-    ).sort((a, b) => b.amount - a.amount).slice(0, 15);
-    return `TOP INCOME LINE ITEMS — ${latestMonth} (all RTOs combined, sorted by amount desc):\n` +
-      allItems.map((i, idx) => `  ${idx + 1}. ${i.account} (${i.rto}): ${fmtMoney(i.amount)} [${Math.round(i.amount)}]`).join("\n");
-  })();
+  const { plRawSection, plTopLineItems } = pilotPlSections(plRecords, fmtMoney);
   const topProjects = (() => {
     const withIncome = projects.filter(p => p.income != null && p.income > 0).sort((a, b) => b.income - a.income).slice(0, 10);
     if (!withIncome.length) return "TOP PROJECTS BY INCOME: No project income data available.";
@@ -9510,6 +9490,28 @@ function packToolbar(fileBase) {
 
 // Mon–Fri days in a month ("YYYY-MM"), public holidays not excluded. The current month counts only up to today,
 // so a mid-month pack is not understated; a month that has not started has none.
+// Course revenue = income accounts named "FFS/I - <course>" or "Fee for Service Income - <course>" (after the
+// account code). Returns the course name without code or prefix, or null for any other account (rent, interest, fees…).
+function courseRevenueName(account) {
+  const m = /^(?:FFS\s*\/\s*I|Fee\s+for\s+Service\s+Income)\b\s*[-–:]?\s*(.*)$/i.exec(String(account || "").replace(/^\s*\d+(?:-\d+)+\s*[-–]?\s*/, "").trim());
+  return m ? (m[1].trim() || "Unnamed course") : null;
+}
+// One row per course: lines with the same course name (either prefix, any code) are added together
+function courseRevenueLines(lineItems) {
+  const by = new Map();
+  (lineItems || []).forEach(li => {
+    if (li.category !== "trading_income" && li.category !== "other_income") return;
+    const name = courseRevenueName(li.account);
+    if (!name) return;
+    const key = name.toLowerCase().replace(/\s+/g, " ");
+    const row = by.get(key) || { key, course: name, amount: 0, accounts: [] };
+    row.amount += Number(li.amount) || 0;
+    row.accounts.push(li.account);
+    by.set(key, row);
+  });
+  return [...by.values()].sort((a, b) => b.amount - a.amount || a.course.localeCompare(b.course));
+}
+
 function weekdaysInMonth(mo, today = new Date()) {
   const [y, m] = String(mo || "").split("-").map(Number);
   if (!y || !m) return 0;
@@ -9571,10 +9573,6 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
   function csv(rto, mo, f) { const r = csM.find(x => x.rto === rto && x.month === mo); return r ? (r[f] || 0) : 0; }
   function grpPl(mo, f)    { return entKeys.reduce((s, k) => s + plv(k, mo, f), 0); }
   function grpCs(mo, f)    { return entKeys.reduce((s, k) => s + csv(k, mo, f), 0); }
-  function lineAmount(rto, mo, account, category) {
-    const r = plM.find(x => x.rto === rto && x.month === mo);
-    return (r?.lineItems || []).filter(li => li.account === account && (!category || li.category === category)).reduce((s, li) => s + li.amount, 0);
-  }
 
   function fm(v) {
     if (v == null || isNaN(v)) return "—";
@@ -9835,30 +9833,37 @@ function generateFinancePack({ plRecords = [], cashRecords = [], commentary = nu
         cmtPanel(head, fm(ct), "Collections " + moFull(cur), TEAL, bulletsFor(c, rules))) + insightStrip(c));
   }
 
-  /* S10–S12: Revenue by course */
+  /* S10–S12: Revenue by course — FFS/I and Fee for Service Income accounts only, one row per course */
   function sRev(entKey, entLabel, head) {
-    const r = plM.find(x => x.rto === entKey && x.month === cur);
-    const items = (r?.lineItems || []).filter(li => li.category === "trading_income" || li.category === "other_income").sort((a, b) => b.amount - a.amount);
-    const total = plv(entKey, cur, "tradingIncome") + plv(entKey, cur, "otherIncome");
-    const prevTotal = plv(entKey, prev, "tradingIncome") + plv(entKey, prev, "otherIncome");
+    const items = courseRevenueLines(plM.find(x => x.rto === entKey && x.month === cur)?.lineItems);
+    const prevItems = courseRevenueLines(plM.find(x => x.rto === entKey && x.month === prev)?.lineItems);
+    const prevOf = key => prevItems.find(p => p.key === key)?.amount || 0;
+    const total = items.reduce((t, x) => t + x.amount, 0), prevTotal = prevItems.reduce((t, x) => t + x.amount, 0);
+    const trading = plv(entKey, cur, "tradingIncome");
+    const sharePct = trading ? Math.round(total / trading * 100) : null;
     const top = items.slice(0, 13), rest = items.slice(13);
-    const disp = rest.length ? [...top, { account: "Other lines (" + rest.length + ")", amount: rest.reduce((s, x) => s + x.amount, 0) }] : top;
-    const barItems = disp.map(li => ({ label: li.account, value: li.amount, color: COVER_BG }));
+    const disp = rest.length ? [...top, { course: "Other courses (" + rest.length + ")", amount: rest.reduce((t, x) => t + x.amount, 0) }] : top;
+    const barItems = disp.map(li => ({ label: li.course, value: li.amount, color: COVER_BG }));
     const top1 = items[0];
     const topPct = total ? Math.round((top1?.amount || 0) / total * 100) : 0;
     const rules = [
-      "Trading income: " + fm(total) + ".",
-      top1 ? "Largest line: " + top1.account + " at " + fm(top1.amount) + " (" + topPct + "%)." : null,
-      items.length + " revenue line" + (items.length !== 1 ? "s" : "") + " this month.",
+      "Course revenue: " + fm(total) + (sharePct != null ? " (" + sharePct + "% of trading income)." : "."),
+      top1 ? "Largest course: " + top1.course + " at " + fm(top1.amount) + " (" + topPct + "% of course revenue)." : null,
+      items.length + " course" + (items.length !== 1 ? "s" : "") + " with revenue this month.",
     ];
     const c = register("rev-" + entKey, "revenue", "Revenue by course — " + entLabel, {
-      entity: entLabel, month: moFull(cur), totalIncome: total, prevTotalIncome: prevTotal, changePct: momPct(total, prevTotal), revenueLines: items.length,
-      topLines: top.map(li => { const p = lineAmount(entKey, prev, li.account, li.category);
-        return { account: li.account, amount: li.amount, shareOfIncomePct: pctOf(li.amount, total), prevAmount: p, change: li.amount - p }; }),
-      ...(rest.length ? { otherLines: { count: rest.length, amount: rest.reduce((s, x) => s + x.amount, 0) } } : {}),
+      entity: entLabel, month: moFull(cur), basis: "course revenue = income accounts named FFS/I or Fee for Service Income, one row per course",
+      courseRevenue: total, prevCourseRevenue: prevTotal, changePct: momPct(total, prevTotal), tradingIncome: trading, courseShareOfTradingIncomePct: pctOf(total, trading), courses: items.length,
+      topCourses: top.map(li => { const p = prevOf(li.key);
+        return { course: li.course, amount: li.amount, shareOfCourseRevenuePct: pctOf(li.amount, total), prevAmount: p, change: li.amount - p }; }),
+      ...(rest.length ? { otherCourses: { count: rest.length, amount: rest.reduce((t, x) => t + x.amount, 0) } } : {}),
     }, rules);
+    const body = items.length
+      ? hbarCol(barItems, c, { pad: 8, label: "Revenue by course" })
+      : "<div class='chart-col'><div class='empty'>No course revenue lines (FFS/I or Fee for Service Income) in " + esc(moFull(cur)) + ".</div></div>";
     return slide(slHdr("Revenue by course — " + entLabel, moFull(cur).toUpperCase())
-      + bodyRow(hbarCol(barItems, c, { pad: 8, label: "Revenue by course" }), cmtPanel(head, fm(total), "Trading income " + moFull(cur), TEAL, bulletsFor(c, rules))) + insightStrip(c));
+      + bodyRow(body, cmtPanel(head, fm(total), "Course revenue " + moFull(cur) + (sharePct != null ? " · " + sharePct + "% of trading income" : ""), TEAL, bulletsFor(c, rules))) + insightStrip(c)
+      + "<p class='note'>Course revenue = income accounts named FFS/I or Fee for Service Income; the same course under both is shown as one row. Other income lines (rent, interest, fees, materials) are left out.</p>");
   }
 
   /* S13: Consolidated cost base — top 20 */
